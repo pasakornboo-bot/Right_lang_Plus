@@ -1,0 +1,40 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build RightLangPlus.exe
+        shell: pwsh
+        run: |
+          ./build.ps1
+
+      - name: Package RightLangPlus.zip
+        shell: pwsh
+        run: |
+          $staging = Join-Path $env:RUNNER_TEMP "RightLangPlus_Release"
+          if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
+          New-Item -ItemType Directory -Path (Join-Path $staging "dict") -Force | Out-Null
+          Copy-Item "RightLangPlus.exe" (Join-Path $staging "RightLangPlus.exe") -Force
+          foreach ($f in @("eng.txt", "thai.txt", "user.en.txt", "user.th.txt")) {
+            $src = Join-Path "dict" $f
+            if (Test-Path $src) { Copy-Item $src (Join-Path $staging "dict\$f") -Force }
+          }
+          Compress-Archive -Path "$staging\*" -DestinationPath "RightLangPlus.zip" -Force
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: RightLangPlus.zip
+          generate_release_notes: true
