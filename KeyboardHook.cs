@@ -83,6 +83,9 @@ namespace RightLangPlus
         private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
         [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+        [DllImport("user32.dll")]
         private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
         private const uint KEYEVENTF_KEYUP = 0x0002;
@@ -104,6 +107,8 @@ namespace RightLangPlus
         private IntPtr _hookId = IntPtr.Zero;
         private readonly StringBuilder _buffer = new StringBuilder();
         private volatile bool _isReplacing = false;
+        private readonly object _deferredKeysLock = new object();
+        private readonly Queue<uint> _deferredKeys = new Queue<uint>();
         private volatile bool _isSensitiveField = false;
         private volatile bool _disposed = false;
 
@@ -124,6 +129,42 @@ namespace RightLangPlus
         private DateTime _lastConvertTime = DateTime.MinValue;
         private string _pendingSingleThaiI = null;
         private DateTime _pendingSingleThaiITime = DateTime.MinValue;
+        private readonly Queue<bool> _recentWasThai = new Queue<bool>();
+        private const int MaxContextWords = 5;
+
+        private void RecordContextWord(bool wasThai)
+        {
+            _recentWasThai.Enqueue(wasThai);
+            while (_recentWasThai.Count > MaxContextWords)
+            {
+                _recentWasThai.Dequeue();
+            }
+        }
+
+        private void ClearContext()
+        {
+            _recentWasThai.Clear();
+        }
+
+        private bool IsSentenceMostlyThai()
+        {
+            int th = 0, en = 0;
+            foreach (bool isTh in _recentWasThai)
+            {
+                if (isTh) th++; else en++;
+            }
+            return th >= 2 && th > en;
+        }
+
+        private bool IsSentenceMostlyEnglish()
+        {
+            int th = 0, en = 0;
+            foreach (bool isTh in _recentWasThai)
+            {
+                if (isTh) th++; else en++;
+            }
+            return en >= 2 && en > th;
+        }
 
         public bool Enabled { get; set; }
         public event Action<string> StatusNotification;
@@ -238,12 +279,22 @@ namespace RightLangPlus
 
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && !_isReplacing && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
+            if (nCode >= 0 && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
             {
                 KBDLLHOOKSTRUCT info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
                 if ((info.flags & LLKHF_INJECTED) != 0)
                 {
                     return CallNextHookEx(_hookId, nCode, wParam, lParam);
+                }
+
+                // Queue real keystrokes while replacing so fast typing never loses or reorders characters
+                if (_isReplacing)
+                {
+                    lock (_deferredKeysLock)
+                    {
+                        _deferredKeys.Enqueue(info.vkCode);
+                    }
+                    return (IntPtr)1;
                 }
 
                 int vk = (int)info.vkCode;
@@ -278,6 +329,7 @@ namespace RightLangPlus
                     {
                         _buffer.Clear();
                         _pendingSingleThaiI = null;
+                        if (_isSensitiveField || vk == VK_RETURN || vk == VK_ESCAPE) ClearContext();
                     }
                     return CallNextHookEx(_hookId, nCode, wParam, lParam);
                 }
@@ -292,6 +344,7 @@ namespace RightLangPlus
                 {
                     _buffer.Clear();
                     _pendingSingleThaiI = null;
+                    ClearContext();
                     return CallNextHookEx(_hookId, nCode, wParam, lParam);
                 }
 
@@ -341,11 +394,19 @@ namespace RightLangPlus
                     bool toThai;
                     if (_dict.TrySuggestConversion(word, out converted, out toThai))
                     {
+                        RecordContextWord(toThai);
+                        if (vk == VK_RETURN) ClearContext();
                         int boundaryVk = vk;
                         _isReplacing = true;
                         QueueWork(() => PerformAutoReplace(word, converted, toThai, boundaryVk, word.Length));
                         return (IntPtr)1;
                     }
+
+                    if (!string.IsNullOrEmpty(word))
+                    {
+                        RecordContextWord(Kedmanee.IsMostlyThai(word));
+                    }
+                    if (vk == VK_RETURN) ClearContext();
                     return CallNextHookEx(_hookId, nCode, wParam, lParam);
                 }
 
@@ -384,7 +445,22 @@ namespace RightLangPlus
 
                         if (matchedOrig != null)
                         {
+                            // Never interrupt valid Thai typing mid-word to switch Thai -> English
+                            if (!toThai)
+                            {
+                                matchedOrig = null;
+                            }
+                            // If sentence context is mostly English, wait for Space/Enter before switching to Thai
+                            else if (IsSentenceMostlyEnglish() && _buffer.Length < 8)
+                            {
+                                matchedOrig = null;
+                            }
+                        }
+
+                        if (matchedOrig != null)
+                        {
                             _buffer.Clear();
+                            RecordContextWord(toThai);
                             string origCopy = matchedOrig;
                             string convCopy = converted;
                             bool toThaiCopy = toThai;
@@ -461,7 +537,7 @@ namespace RightLangPlus
                 {
                     TapKey((byte)VK_BACK);
                 }
-                Thread.Sleep(25);
+                Thread.Sleep(35);
 
                 // Save clipboard and paste converted text (works in Electron/Chromium!)
                 try
@@ -475,10 +551,25 @@ namespace RightLangPlus
                 catch { }
 
                 string suffix = boundaryVk == VK_SPACE ? " " : "";
-                Clipboard.SetText(converted + suffix);
-                Thread.Sleep(20);
+                bool clipSet = false;
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        Clipboard.SetText(converted + suffix);
+                        clipSet = true;
+                        break;
+                    }
+                    catch
+                    {
+                        Thread.Sleep(15);
+                    }
+                }
+                if (!clipSet) return;
+
+                Thread.Sleep(25);
                 SendCtrlKey((byte)VK_V);
-                Thread.Sleep(35);
+                Thread.Sleep(50);
 
                 if (boundaryVk == VK_RETURN) TapKey((byte)VK_RETURN);
                 else if (boundaryVk == VK_TAB) TapKey((byte)VK_TAB);
@@ -500,10 +591,30 @@ namespace RightLangPlus
             {
                 if (hadText && savedClip != null)
                 {
-                    Thread.Sleep(40);
+                    Thread.Sleep(80);
                     try { Clipboard.SetText(savedClip); } catch { }
                 }
                 _isReplacing = false;
+                ReplayDeferredKeys();
+            }
+        }
+
+        private void ReplayDeferredKeys()
+        {
+            List<uint> keysToReplay = null;
+            lock (_deferredKeysLock)
+            {
+                if (_deferredKeys.Count > 0)
+                {
+                    keysToReplay = new List<uint>(_deferredKeys);
+                    _deferredKeys.Clear();
+                }
+            }
+            if (keysToReplay == null) return;
+
+            foreach (uint vk in keysToReplay)
+            {
+                TapKey((byte)vk);
             }
         }
 
@@ -557,6 +668,7 @@ namespace RightLangPlus
                     try { Clipboard.SetText(savedClip); } catch { }
                 }
                 _isReplacing = false;
+                ReplayDeferredKeys();
             }
         }
 
@@ -607,21 +719,30 @@ namespace RightLangPlus
                     try { Clipboard.SetText(savedClip); } catch { }
                 }
                 _isReplacing = false;
+                ReplayDeferredKeys();
             }
         }
 
         private static void TapKey(byte vk)
         {
-            keybd_event(vk, 0, 0, UIntPtr.Zero);
-            keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            byte scan = (byte)MapVirtualKey(vk, 0);
+            keybd_event(vk, scan, 0, UIntPtr.Zero);
+            Thread.Sleep(3);
+            keybd_event(vk, scan, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            Thread.Sleep(3);
         }
 
         private static void SendCtrlKey(byte vk)
         {
-            keybd_event((byte)VK_CONTROL, 0, 0, UIntPtr.Zero);
-            keybd_event(vk, 0, 0, UIntPtr.Zero);
-            keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event((byte)VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            byte ctrlScan = (byte)MapVirtualKey((uint)VK_CONTROL, 0);
+            byte keyScan = (byte)MapVirtualKey(vk, 0);
+            keybd_event((byte)VK_CONTROL, ctrlScan, 0, UIntPtr.Zero);
+            Thread.Sleep(8);
+            keybd_event(vk, keyScan, 0, UIntPtr.Zero);
+            Thread.Sleep(8);
+            keybd_event(vk, keyScan, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            Thread.Sleep(8);
+            keybd_event((byte)VK_CONTROL, ctrlScan, KEYEVENTF_KEYUP, UIntPtr.Zero);
         }
 
         private static void SwitchInputLanguage(int lcid)

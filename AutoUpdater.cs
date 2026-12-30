@@ -18,7 +18,7 @@ namespace RightLangPlus
 
     public static class AutoUpdater
     {
-        public const string CurrentVersion = "1.1.0";
+        public const string CurrentVersion = "1.2.0";
 
         // Default GitHub Releases API URL (can be overridden by "update_url.txt" next to RightLangPlus.exe)
         public const string DefaultUpdateUrl = "https://api.github.com/repos/pasakornboo-bot/Right_lang_Plus/releases/latest";
